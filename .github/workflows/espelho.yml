@@ -1,0 +1,99 @@
+# Copia este repositório para a organização PyTrackOrganization a cada push.
+#
+# A cópia é de mão única: trabalhe aqui, nunca lá. Ela só avança; se alguém mudar algo direto na organização, este fluxo
+# falha e avisa, em vez de apagar o trabalho da pessoa. A cópia tem o Actions desligado: testes e publicação são daqui.
+#
+# O segredo ESPELHO_TOKEN é poderoso. Por isso este arquivo não usa nenhuma ação de terceiros, não baixa dependência e
+# não roda em pull request.
+name: Espelho em PyTrackOrganization
+
+on:
+  push:
+    branches: ['**', '!renovate/**', '!dependabot/**']
+    tags: ['**']
+  delete:
+  schedule:
+    - cron: '20 6 * * *' # apanha os commits com [skip ci], que não disparam o push
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: espelho-PyTrackOrganization
+  cancel-in-progress: false
+
+jobs:
+  espelhar:
+    name: Copiar para PyTrackOrganization
+    if: github.repository == 'estevam5s/pytrack-bot'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Copiar
+        env:
+          GH_TOKEN: ${{ secrets.ESPELHO_TOKEN }}
+          ORIGEM: ${{ github.repository }}
+          DESTINO: PyTrackOrganization/${{ github.event.repository.name || 'pytrack-bot' }}
+          EVENTO: ${{ github.event_name }}
+          REF: ${{ github.ref }}
+          PUSH_APAGOU: ${{ github.event.deleted }}
+          APAGADA: ${{ github.event.ref }}
+          TIPO: ${{ github.event.ref_type }}
+        run: |
+          set -euo pipefail
+          resumo() { echo "$1" | tee -a "${GITHUB_STEP_SUMMARY:-/dev/null}"; }
+          [ -n "$GH_TOKEN" ] || { echo "::error::Falta o segredo ESPELHO_TOKEN em $ORIGEM."; exit 1; }
+          # A senha vai pelo ajudante do git: não aparece em endereço, argumento nem log.
+          # shellcheck disable=SC2016
+          git() { command git -c credential.helper= -c 'credential.helper=!f() { echo username=x-access-token; echo "password=$GH_TOKEN"; }; f' "$@"; }
+
+          # Quem trata a remoção é o evento delete, que vem junto.
+          [ "$PUSH_APAGOU" != "true" ] || exit 0
+
+          dados=$(gh api "repos/$ORIGEM")
+          privado=$(jq -r .private <<< "$dados")
+          # O GitHub redireciona nomes antigos: só vale se o que respondeu for mesmo a cópia, e nunca o original.
+          la=$(gh api "repos/$DESTINO" -q .full_name 2> /dev/null || true)
+          if [ "$la" != "$DESTINO" ]; then
+            gh api -X POST "orgs/${DESTINO%/*}/repos" -f name="${DESTINO#*/}" -F private="$privado" --silent
+            resumo "Criado $DESTINO"
+          fi
+          # Um original que virou privado não pode continuar público na cópia.
+          if [ "$privado" = "true" ] && [ "$(gh api "repos/$DESTINO" -q .private)" != "true" ]; then
+            gh api -X PATCH "repos/$DESTINO" -F private=true --silent
+          fi
+          gh api -X PUT "repos/$DESTINO/actions/permissions" -F enabled=false --silent
+
+          command git init -q --bare espelho && cd espelho
+          de="https://github.com/$ORIGEM.git"; para="https://github.com/$DESTINO.git"
+
+          if [ "$EVENTO" = "delete" ]; then
+            [ "$TIPO" = "tag" ] && alvo="refs/tags/$APAGADA" || alvo="refs/heads/$APAGADA"
+            # Só apaga lá se aqui ela não existe mais (pode ter sido recriada).
+            if [ -z "$(git ls-remote "$de" "$alvo")" ] && [ -n "$(git ls-remote "$para" "$alvo")" ]; then
+              git push -q "$para" --delete "$alvo"
+              resumo "Apagado em $DESTINO: $alvo"
+            fi
+            exit 0
+          fi
+
+          if [ "$EVENTO" = "push" ]; then
+            refs=("$REF:$REF")
+            [ -n "$(git ls-remote "$de" "$REF")" ] || exit 0
+          else
+            refs=('refs/heads/*:refs/heads/*' 'refs/tags/*:refs/tags/*' '^refs/heads/renovate/*' '^refs/heads/dependabot/*')
+          fi
+          git fetch -q --no-tags "$de" "${refs[@]}"
+          # Sem "+" e sem --force: só avança.
+          mapfile -t envio < <(command git for-each-ref --format='%(refname):%(refname)')
+          if ! git push --porcelain "$para" "${envio[@]}"; then
+            echo "::error::$DESTINO tem algo que $ORIGEM não tem. Traga para cá o que foi feito lá e envie de novo."
+            exit 1
+          fi
+
+          # A cópia se apresenta como cópia, com os mesmos assuntos do original.
+          jq '{description: (((.description // "") | .[0:300]) + " (cópia de \(.full_name))" | ltrimstr(" ")),
+               homepage: (if (.homepage // "") == "" then .html_url else .homepage end), default_branch,
+               has_issues: false, has_projects: false, has_wiki: false}' <<< "$dados" | gh api -X PATCH "repos/$DESTINO" --input - --silent
+          jq '{names: .topics}' <<< "$dados" | gh api -X PUT "repos/$DESTINO/topics" --input - --silent
+          resumo "$ORIGEM copiado para $DESTINO"
